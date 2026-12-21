@@ -1,0 +1,458 @@
+/* ====================================================================
+   $File:     ccb.c      $
+   $Date:     2026-12-16 $
+   $Revision: 2026-12-21 $
+   $Creator:  I Am a Cat $
+   ==================================================================== 
+
+   NOTE: ccb is a simple, script-driven build tool. This project is
+         experimental and is not designed for universal use.
+     
+   NOTE: String_list is a dynamic string array for source files, object
+         files, options and libs.
+	 
+   NOTE: Compilation and linking are separate stages:
+         source -> object (.o) -> executable
+
+   NOTE: The build script assembles independent source/object/library
+         lists for each target.
+	 
+   NOTE: Shared-library objects should be built separately with -fPIC.
+	 
+   NOTE: Arena owns temporary build-time memory; should free it after
+         the build.
+	 
+   TODO: Incremental build (recompile only changed sources).
+   TODO: Debug / Release build configurations.
+   TODO: Windows support.
+
+   ==================================================================== */
+
+
+#define _POSIX_C_SOURCE 200809L
+
+// Linux
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <dirent.h>
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+typedef int8_t    s8;
+typedef int16_t  s16;
+typedef int32_t  s32;
+typedef int64_t  s64;
+typedef uint8_t   u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef float    f32;
+typedef double   f64;
+typedef s32      b32;
+
+#define global_variable static
+#define local_persist static
+
+// ====================================================================
+// $ Macros $
+// ====================================================================
+
+#define ASSERT(expr, message)				\
+  do {							\
+    if (!(expr)) {					\
+      fprintf(stderr, "[ERROR] %s() at %s:%d: %s\n",	\
+              __func__, __FILE__, __LINE__, message);	\
+      abort();						\
+    }							\
+  } while (0)
+  
+#define ADD_OPTIONS(cmd, ...)				\
+  do {							\
+    const char *args[] = {__VA_ARGS__, NULL};	        \
+    for (int i = 0; args[i]; i++) {			\
+      SL_append(cmd, args[i]);				\
+    }							\
+  } while (0)
+
+#define ADD_LIBRARIES(lib, ...)				\
+  do {							\
+    const char *args[] = {__VA_ARGS__, NULL};	        \
+    for (int i = 0; args[i]; i++) {			\
+      SL_append(lib, args[i]);				\
+    }							\
+  } while (0)
+
+// ====================================================================
+// $ Structures $
+// ====================================================================
+
+// NOTE: capacity, size (Byte)
+typedef struct {
+  u8    *buffer;
+  size_t capacity;
+  size_t offset;
+} Arena;
+
+typedef struct {
+  char **items;
+  size_t count;
+  size_t count_max;
+} String_list;
+
+// ====================================================================
+// $ Global Variables $
+// ====================================================================
+
+typedef enum { MODE_C = 0, MODE_CPP = 1 } Build_mode;
+
+global_variable Arena global_arena = {0};
+global_variable Build_mode global_build_mode = 0;
+
+// ====================================================================
+// $ Memory Management $
+// ====================================================================
+
+b32 arena_init(Arena *arena, size_t capacity) {
+  arena->buffer = malloc(capacity);
+  
+  if (!arena->buffer)
+    return 0;
+  
+  arena->capacity = capacity;
+  arena->offset = 0;
+  return 1;
+}
+
+#define DEFAULT_ALIGN 16
+
+void *arena_alloc(Arena *arena, size_t size) {
+  if (size > SIZE_MAX - (DEFAULT_ALIGN - 1))
+    return NULL;
+  
+  size = (size + DEFAULT_ALIGN - 1) & ~(DEFAULT_ALIGN - 1);
+  
+  if (arena->offset > arena->capacity)
+    return NULL;
+  if (size > arena->capacity - arena->offset)
+    return NULL;
+  
+  void *ptr = arena->buffer + arena->offset;
+  arena->offset += size;
+  return ptr;
+}
+
+void arena_reset(Arena *arena) {
+  arena->offset = 0;
+}
+
+void arena_free(Arena *arena) {
+  free(arena->buffer);
+  *arena = (Arena){0};
+}
+
+// ====================================================================
+// $ String List Functions $
+// ====================================================================
+
+// NOTE: "SL" stands for "String List"
+void SL_append(String_list *sl, const char *str) {
+  if (sl->count >= sl->count_max) {
+    size_t count_max_new = 0;
+    char **new_items = NULL;
+    
+    ASSERT(sl->count_max <= SIZE_MAX / 2,
+	   "count_max overflow!");
+    
+    count_max_new = sl->count_max ? sl->count_max * 2 : 8;
+    
+    ASSERT(count_max_new <= SIZE_MAX / sizeof(*sl->items),
+	   "count_max overflow!");
+    
+    new_items = arena_alloc(
+			    &global_arena,
+			    count_max_new * sizeof(*new_items)
+			   );
+
+    ASSERT(new_items, "arena_alloc failed!");
+    
+    if (sl->count) {
+      memcpy(
+	     new_items,
+	     sl->items,
+	     sl->count * sizeof(*new_items)
+	    );
+    }
+    
+    sl->items = new_items;
+    sl->count_max = count_max_new;
+  }
+
+  // NOTE: "NULL" should only be available for building functions!
+  if (str == NULL) {
+    sl->items[sl->count++] = NULL;
+    return;
+  }
+  
+  char *copy = arena_alloc(&global_arena, strlen(str) + 1);
+  ASSERT(copy != NULL, "arena_alloc failed!");
+  
+  strcpy(copy, str);
+  sl->items[sl->count++] = copy;
+}
+
+void SL_merge(String_list *pre_sl, String_list *new_sl) {
+  for (size_t i = 0; i < new_sl->count; i++) {
+    SL_append(pre_sl, new_sl->items[i]);
+  }
+}
+
+// ====================================================================
+// $ Process Management $
+// ====================================================================
+
+// NOTE: Execute a command. args must end with NULL.
+void CMD(char *const args[]) {
+  pid_t pid = fork();
+  if (pid < 0) {
+    perror("fork");
+    exit(EXIT_FAILURE);
+  }
+  if (pid == 0) {
+    execvp(args[0], args);
+    perror("execvp");
+    _exit(127);
+  }
+  int status;
+  if (waitpid(pid, &status, 0) < 0) {
+    perror("waitpid");
+    exit(EXIT_FAILURE);
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    fprintf(stderr, "Command failed: %s\n", args[0]);
+    exit(EXIT_FAILURE);
+  }
+}
+
+// ====================================================================
+// $ File Management $
+// ====================================================================
+
+typedef DIR Directory;
+typedef struct dirent Directory_entry;
+typedef struct stat Status;
+
+b32 has_extension(const char *name, const char *extension) {
+  size_t name_length = strlen(name);
+  size_t extension_length = strlen(extension);
+
+  return name_length >= extension_length &&
+    strcmp(name + name_length - extension_length, extension) == 0;
+}
+
+#define MAX_PATH      1024
+#define MAX_RECURSION 8
+
+String_list find_source(const char *directory, u8 recursion) {
+  String_list src = {0};
+  Directory *dir = opendir(directory);
+  ASSERT(dir != NULL, "opendir failed!");
+  Directory_entry *entry;
+  Status status;
+
+  // NOTE: Walk directories, "readdir()" is an iterator.
+  while ((entry = readdir(dir)) != NULL) {
+    char *name = entry->d_name;
+    
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+      continue;
+    if (strcmp(name, "ccb.c") == 0 )
+      continue;
+    
+    char path[MAX_PATH];
+    int n = snprintf(path, sizeof(path), "%s/%s", directory, name);
+    
+    ASSERT(n >= 0 && (size_t)n < sizeof(path), "Path too long!");
+    ASSERT(stat(path, &status) == 0, "stat failed!");
+    
+    if (S_ISDIR(status.st_mode)) {
+      
+      if (recursion > 0) {
+	String_list tmp_src = find_source(path, recursion - 1);
+	SL_merge(&src, &tmp_src);
+      }
+      
+    }
+    else if (S_ISREG(status.st_mode)) {
+      switch (global_build_mode) {
+	
+      case MODE_C: {
+	if (has_extension(name, ".c")) SL_append(&src, path);
+      } break;
+	
+      case MODE_CPP: {
+	if (has_extension(name, ".cpp")) SL_append(&src, path);
+      } break;
+	
+      default: {
+	ASSERT(0, "Unsupported build mode!");
+      } break;
+	
+      }
+    }
+  }
+  
+  ASSERT(closedir(dir) == 0, "closedir failed!");
+  return src;
+}
+
+// ====================================================================
+// $ Building Procedure $
+// ====================================================================
+// NOTE: args must end with NULL!
+
+void select_compiler(String_list *cmd) {
+  switch (global_build_mode) {
+    
+  case MODE_C: {
+    SL_append(cmd, "gcc");
+  } break;
+    
+  case MODE_CPP: {
+    SL_append(cmd, "g++");
+  } break;
+    
+  default: {
+    ASSERT(0, "Unsupported build mode!");
+  } break;
+    
+  }
+}
+
+String_list build_object(String_list opt, String_list src) {
+  String_list obj = {0};
+
+  for (size_t i = 0; i < src.count; i++) {
+    size_t src_path_len = strlen(src.items[i]);
+    size_t path_size = src_path_len + 1;
+    char *out = arena_alloc(&global_arena, path_size);
+    ASSERT(out != NULL, "arena_alloc failed!");
+    snprintf(
+	     out,
+	     path_size,
+	     "%.*s.o",
+	     (int)(src_path_len - 2),
+	     src.items[i]
+	    );
+    SL_append(&obj, out);
+    
+    String_list cmd = {0};
+
+    select_compiler(&cmd);
+    
+    SL_merge(&cmd, &opt);
+    SL_append(&cmd, "-c");
+    SL_append(&cmd, src.items[i]);
+    SL_append(&cmd, "-o");
+    SL_append(&cmd, out);
+    SL_append(&cmd, NULL);
+
+    CMD(cmd.items);
+  }
+
+  return obj;
+}
+
+void build_static_library(String_list obj, const char *out) {
+    String_list cmd = {0};
+
+    SL_append(&cmd, "ar");
+    SL_append(&cmd, "rcs");
+    SL_append(&cmd, out);
+
+    SL_merge(&cmd, &obj);
+    SL_append(&cmd, NULL);
+
+    CMD(cmd.items);
+}
+
+void build_dynamic_library(String_list obj, const char *out) {
+    String_list cmd = {0};
+
+    select_compiler(&cmd);
+    
+    SL_append(&cmd, "-shared");
+    SL_merge(&cmd, &obj);
+    
+    SL_append(&cmd, "-o");
+    SL_append(&cmd, out);
+    SL_append(&cmd, NULL);
+
+    CMD(cmd.items);
+}
+
+void build_executable(String_list opt,
+		      String_list obj,
+		      String_list lib,
+		      const char *out) {
+  String_list cmd = {0};
+
+  select_compiler(&cmd);
+  
+  SL_merge(&cmd, &opt);
+  SL_merge(&cmd, &obj);
+  SL_merge(&cmd, &lib);
+  
+  SL_append(&cmd, "-o");
+  SL_append(&cmd, out);
+  SL_append(&cmd, NULL);
+  
+  CMD(cmd.items);
+}
+
+void build_common(String_list opt,
+		  String_list src,
+		  String_list lib,
+		  const char *out) {
+  String_list final = {0};
+
+  select_compiler(&final);
+  
+  SL_merge(&final, &opt);
+  SL_merge(&final, &src);
+  SL_merge(&final, &lib);
+  
+  SL_append(&final, "-o");
+  SL_append(&final, out);
+  SL_append(&final, NULL);
+  
+  CMD(final.items);
+}
+
+// ====================================================================
+// $ Program Entry $
+// ====================================================================
+
+int main(int argc, char *argv[]) {
+
+  b32 arena_init_status = arena_init(&global_arena, 1024 * 1024);
+  ASSERT(arena_init_status, "arena_init failed!");
+
+  // ==================================================================
+  // Set up building here!!
+  // ==================================================================
+
+  // ...
+  
+  // ==================================================================
+  // The end!!
+  // ==================================================================
+  
+  arena_free(&global_arena);
+  return 0;
+}
