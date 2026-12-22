@@ -103,6 +103,8 @@ typedef enum { MODE_C = 0, MODE_CPP = 1 } Build_mode;
 
 global_variable Arena global_arena = {0};
 global_variable Build_mode global_build_mode = 0;
+global_variable String_list self_rebuild_option = {0};
+global_variable b32 self_updated = 0;
 
 // ====================================================================
 // $ Memory Management $
@@ -206,7 +208,7 @@ void SL_merge(String_list *pre_sl, String_list *new_sl) {
 // $ Process Management $
 // ====================================================================
 
-void CMD(char *const args[]) {
+b32 CMD(char *const args[]) {
 
 #if defined(_WIN32)
   
@@ -219,10 +221,8 @@ void CMD(char *const args[]) {
     perror("_spawnvp");
     exit(EXIT_FAILURE);
   }
-  if (status != 0) {
-    fprintf(stderr, "Command failed: %s\n", args[0]);
-    exit(EXIT_FAILURE);
-  }
+
+  return status == 0;
   
 #elif defined(__linux__)
 
@@ -247,6 +247,34 @@ void CMD(char *const args[]) {
     exit(EXIT_FAILURE);
   }
 
+  // TODO: Return status
+
+#endif
+  
+}
+
+void self_restart(void) {
+
+#if defined(_WIN32)
+
+  char *args[] = {"_ccb.exe", "1", NULL};
+  
+  intptr_t status = _spawnvp(
+			     _P_NOWAIT,
+			     "_ccb.exe",
+			     (const char *const *)args
+			     );
+  if (status == -1) {
+    perror("_spawnvp");
+    exit(EXIT_FAILURE);
+  }
+
+  exit(EXIT_SUCCESS);
+  
+#elif defined(__linux__)
+
+  // TODO ...
+  
 #endif
   
 }
@@ -271,6 +299,42 @@ b32 has_extension(const char *name, const char *extension) {
 
   return name_length >= extension_length &&
     strcmp(name + name_length - extension_length, extension) == 0;
+}
+
+b32 has_file(const char *directory, const char *file_name) {
+  b32 found = 0;
+  
+#if defined(_WIN32)
+
+  // NOTE: MAX_PATH has been defined in "windows.h"
+  char search_path[MAX_PATH];
+  int n = snprintf(
+		   search_path,
+		   sizeof(search_path),
+		   "%s\\*",
+		   directory
+		   );
+  ASSERT(n >= 0 && (size_t)n < sizeof(search_path), "Path too long!");
+  
+  WIN32_FIND_DATAA entry;
+  HANDLE dir = FindFirstFileA(search_path, &entry);
+
+  ASSERT(dir != INVALID_HANDLE_VALUE, "Find first file failed!");
+
+  do {
+    char *name = entry.cFileName;
+    if (strcmp(name, file_name) == 0) found = 1;
+  } while (FindNextFileA(dir, &entry));
+
+  ASSERT(FindClose(dir), "Find close failed!");
+  
+#elif defined(__linux__)
+
+  // TODO ...
+  
+#endif
+
+  return found;
 }
 
 #define MAX_RECURSION 8
@@ -419,14 +483,27 @@ String_list build_object(String_list opt, String_list src) {
 
   for (size_t i = 0; i < src.count; i++) {
     size_t src_path_len = strlen(src.items[i]);
-    size_t path_size = src_path_len + 1;
+    size_t path_size = src_path_len + strlen(OBJ_EXT) + 1;
     char *out = arena_alloc(&global_arena, path_size);
     ASSERT(out != NULL, "arena_alloc failed!");
+
+    int base_len = 0;
+    switch (global_build_mode) {
+    case MODE_C: {
+      base_len = (int)(src_path_len - 2);
+    } break;
+    case MODE_CPP: {
+      base_len = (int)(src_path_len - 4);
+    } break;
+    default: {
+      ASSERT(0, "Unsupported build mode!");
+    } break;
+    }
     snprintf(
 	     out,
 	     path_size,
 	     "%.*s" OBJ_EXT,
-	     (int)(src_path_len - 2),
+	     base_len,
 	     src.items[i]
 	    );
     SL_append(&obj, out);
@@ -514,25 +591,107 @@ void build_common(String_list opt,
   CMD(final.items);
 }
 
+void self_rebuild(void) {
+  String_list cmd = {0};
+  
+  SL_append(&cmd, "gcc");
+  SL_merge(&cmd, &self_rebuild_option);
+  SL_append(&cmd, "ccb.c");
+  SL_append(&cmd, "-o");
+
+#if defined(_WIN32)
+  
+  SL_append(&cmd, "_ccb.exe");
+  
+#elif defined(__linux__)
+
+  // TODO ...
+  
+#endif
+  
+  SL_append(&cmd, NULL);
+  
+  if (!CMD(cmd.items)) {
+    fprintf(stderr, "Self rebuild failed!\n");
+    return;
+  }
+  self_restart();
+}
+
 // ====================================================================
 // $ Program Entry $
 // ====================================================================
 
-int main(int argc, char *argv[]) {
+int main(int argc, char **argv) {
 
+  self_updated = (argc > 1);
+  
   b32 arena_init_status = arena_init(&global_arena, 1024 * 1024);
   ASSERT(arena_init_status, "arena_init failed!");
 
+  // Self-rebuilding:
+  ADD_OPTIONS(
+	      &self_rebuild_option,
+	      "-std=c11"
+	      // "-Wall",
+	      // "-Wextra"
+	      );
+  
+  if (!self_updated) {
+    self_rebuild();
+  } else {
+
+#if defined(_WIN32)
+    
+    if (remove("ccb.exe") != 0) {
+      perror("remove ccb.exe");
+      exit(EXIT_FAILURE);
+    }
+    if (rename("_ccb.exe", "ccb.exe") != 0) {
+      perror("rename _ccb.exe");
+      exit(EXIT_FAILURE);
+    }
+
+#elif defined(__linux__)
+
+    // TODO ...
+
+#endif
+    
+  }
+  
   // ==================================================================
   // Set up building here!!
   // ==================================================================
 
-  // ...
+  global_build_mode = MODE_C;
+
+  String_list dll_src = find_source("src", MAX_RECURSION);
+  String_list app_src = find_source("app", MAX_RECURSION);
+  String_list dll_opt = {0};
+  String_list app_opt = {0};
+  String_list app_lib = {0};
+
+  ADD_OPTIONS(&dll_opt,
+	      "-Wall", "-Wextra", "-O2",
+	      "-Iinclude",
+	      "-DMATHKIT_BUILD");
+  ADD_OPTIONS(&app_opt,
+	      "-Wall", "-Wextra", "-O2",
+	      "-Iinclude");
+
+  String_list dll_obj = build_object(dll_opt, dll_src);
+  build_dynamic_library(dll_obj, "bin/mathkit.dll");
+
+  ADD_OPTIONS(&app_lib,
+	      "-Lbin", "-lmathkit");
+  build_common(app_opt, app_src, app_lib, "bin/test_app.exe");
   
   // ==================================================================
   // The end!!
   // ==================================================================
   
   arena_free(&global_arena);
+  
   return 0;
 }
