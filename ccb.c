@@ -3,31 +3,11 @@
    $Date:     2026-12-16 $
    $Revision: 2026-12-21 $
    $Creator:  I Am a Cat $
-   ==================================================================== 
-
-   NOTE: ccb is a simple, script-driven build tool. This project is
-         experimental and is not designed for universal use.
-     
-   NOTE: String_list is a dynamic string array for source files, object
-         files, options and libs.
-	 
-   NOTE: Compilation and linking are separate stages:
-         source -> object (.o) -> executable
-
-   NOTE: The build script assembles independent source/object/library
-         lists for each target.
-	 
-   NOTE: Shared-library objects should be built separately with -fPIC.
-	 
-   NOTE: Arena owns temporary build-time memory; should free it after
-         the build.
-	 
-   TODO: Incremental build (recompile only changed sources).
-   TODO: Debug / Release build configurations.
-   TODO: Windows support.
-
    ==================================================================== */
 
+// TODO: Incremental build (recompile only changed sources).
+// TODO: Debug / Release build configurations.
+// TODO: Windows support.
 
 #define _POSIX_C_SOURCE 200809L
 
@@ -314,8 +294,8 @@ String_list find_source(const char *directory, u8 recursion) {
 // ====================================================================
 // $ Building Procedure $
 // ====================================================================
-// NOTE: args must end with NULL!
 
+// NOTE: args must end with NULL!
 void select_compiler(String_list *cmd) {
   switch (global_build_mode) {
     
