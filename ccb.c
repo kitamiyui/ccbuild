@@ -7,16 +7,26 @@
 
 // TODO: Incremental build (recompile only changed sources).
 // TODO: Debug / Release build configurations.
-// TODO: Windows support.
+
+#if defined(_WIN32)
+
+#include <windows.h>
+#include <process.h>
+#include <errno.h>
+
+#elif defined(__linux__)
 
 #define _POSIX_C_SOURCE 200809L
 
-// Linux
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <dirent.h>
+
+#else
+#error Unsupported platform
+#endif
 
 #include <stdint.h>
 #include <stddef.h>
@@ -196,8 +206,27 @@ void SL_merge(String_list *pre_sl, String_list *new_sl) {
 // $ Process Management $
 // ====================================================================
 
-// NOTE: Execute a command. args must end with NULL.
 void CMD(char *const args[]) {
+
+#if defined(_WIN32)
+  
+  intptr_t status = _spawnvp(
+			     _P_WAIT,
+			     args[0],
+			     (const char *const *)args
+			     );
+  if (status == -1) {
+    perror("_spawnvp");
+    exit(EXIT_FAILURE);
+  }
+  if (status != 0) {
+    fprintf(stderr, "Command failed: %s\n", args[0]);
+    exit(EXIT_FAILURE);
+  }
+  
+#elif defined(__linux__)
+
+  // NOTE: Execute a command. args must end with NULL.
   pid_t pid = fork();
   if (pid < 0) {
     perror("fork");
@@ -217,15 +246,24 @@ void CMD(char *const args[]) {
     fprintf(stderr, "Command failed: %s\n", args[0]);
     exit(EXIT_FAILURE);
   }
+
+#endif
+  
 }
 
 // ====================================================================
 // $ File Management $
 // ====================================================================
 
+#if defined(__linux__)
+
 typedef DIR Directory;
 typedef struct dirent Directory_entry;
 typedef struct stat Status;
+
+#define MAX_PATH 1024
+
+#endif
 
 b32 has_extension(const char *name, const char *extension) {
   size_t name_length = strlen(name);
@@ -235,11 +273,63 @@ b32 has_extension(const char *name, const char *extension) {
     strcmp(name + name_length - extension_length, extension) == 0;
 }
 
-#define MAX_PATH      1024
 #define MAX_RECURSION 8
 
 String_list find_source(const char *directory, u8 recursion) {
   String_list src = {0};
+
+#if defined(_WIN32)
+
+  char search_path[MAX_PATH];
+  int n = snprintf(
+		   search_path,
+		   sizeof(search_path),
+		   "%s\\*",
+		   directory
+		   );
+
+  ASSERT(n >= 0 && (size_t)n < sizeof(search_path), "Path too long!");
+  
+  WIN32_FIND_DATAA entry;
+  HANDLE dir = FindFirstFileA(search_path, &entry);
+
+  ASSERT(dir != INVALID_HANDLE_VALUE, "Find first file failed!");
+
+  do {
+    char *name = entry.cFileName;
+
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+      continue;
+    if (strcmp(name, "ccb.c") == 0)
+      continue;
+
+    char path[MAX_PATH];
+    n = snprintf(path, sizeof(path), "%s/%s", directory, name);
+    ASSERT(n >= 0 && (size_t)n < sizeof(path), "Path too long!");
+
+    if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+      if (recursion > 0) {
+	String_list tmp = find_source(path, recursion - 1);
+	SL_merge(&src, &tmp);
+      }
+    } else {
+      switch (global_build_mode) {
+      case MODE_C:
+	if (has_extension(name, ".c")) SL_append(&src, path);
+	break;
+      case MODE_CPP:
+	if (has_extension(name, ".cpp")) SL_append(&src, path);
+	break;
+      default:
+	ASSERT(0, "Unsupported build mode!");
+      }
+    }    
+  } while (FindNextFileA(dir, &entry));
+
+  ASSERT(FindClose(dir), "Find close failed!");
+
+#elif defined(__linux__)
+  
   Directory *dir = opendir(directory);
   ASSERT(dir != NULL, "opendir failed!");
   Directory_entry *entry;
@@ -267,27 +357,25 @@ String_list find_source(const char *directory, u8 recursion) {
 	SL_merge(&src, &tmp_src);
       }
       
-    }
-    else if (S_ISREG(status.st_mode)) {
+    } else if (S_ISREG(status.st_mode)) {
       switch (global_build_mode) {
-	
       case MODE_C: {
 	if (has_extension(name, ".c")) SL_append(&src, path);
       } break;
-	
       case MODE_CPP: {
 	if (has_extension(name, ".cpp")) SL_append(&src, path);
       } break;
-	
       default: {
 	ASSERT(0, "Unsupported build mode!");
       } break;
-	
       }
     }
   }
   
   ASSERT(closedir(dir) == 0, "closedir failed!");
+
+#endif
+  
   return src;
 }
 
@@ -295,22 +383,34 @@ String_list find_source(const char *directory, u8 recursion) {
 // $ Building Procedure $
 // ====================================================================
 
+#if defined(_WIN32)
+
+#define OBJ_EXT ".obj"
+#define STATIC_LIB_EXT ".lib"
+#define DYNAMIC_LIB_EXT ".dll"
+#define EXE_EXT ".exe"
+
+#elif defined(__linux__)
+
+#define OBJ_EXT ".o"
+#define STATIC_LIB_EXT ".a"
+#define DYNAMIC_LIB_EXT ".so"
+#define EXE_EXT ""
+
+#endif
+
 // NOTE: args must end with NULL!
 void select_compiler(String_list *cmd) {
   switch (global_build_mode) {
-    
   case MODE_C: {
     SL_append(cmd, "gcc");
   } break;
-    
   case MODE_CPP: {
     SL_append(cmd, "g++");
   } break;
-    
   default: {
     ASSERT(0, "Unsupported build mode!");
   } break;
-    
   }
 }
 
@@ -325,7 +425,7 @@ String_list build_object(String_list opt, String_list src) {
     snprintf(
 	     out,
 	     path_size,
-	     "%.*s.o",
+	     "%.*s" OBJ_EXT,
 	     (int)(src_path_len - 2),
 	     src.items[i]
 	    );
